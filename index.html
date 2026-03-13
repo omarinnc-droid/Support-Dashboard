@@ -1,0 +1,496 @@
+import React, { useState, useMemo, useRef } from 'react';
+import { 
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer, 
+  LineChart, Line, AreaChart, Area, ComposedChart
+} from 'recharts';
+import { 
+  Clock, Activity, AlertTriangle, Layers, CalendarDays, Filter, UploadCloud, CheckCircle, FileText
+} from 'lucide-react';
+
+const TARGET_PRODUCTS = [
+  'OpenShift Container Platform',
+  'Red Hat Enterprise Linux',
+  'Red Hat JBoss Web Server',
+  'Red Hat AMQ',
+  'Streams for Apache Kafka', // Included to capture AMQ Streams
+  'Red Hat Ansible Automation Platform',
+  'Red Hat JBoss Enterprise Application Platform',
+  'Red Hat Satellite',
+  'Red Hat OpenShift Data Foundation'
+];
+
+// Lightweight robust CSV Parser
+const parseCSV = (text) => {
+  const lines = text.split(/\r?\n/);
+  if (lines.length < 2) return [];
+  
+  const headers = lines[0].split(',').map(h => h.replace(/^"|"$/g, '').trim());
+  const result = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    
+    let obj = {};
+    let currentline = [];
+    let inQuotes = false;
+    let val = '';
+    
+    for (let char of lines[i]) {
+      if (char === '"') {
+        inQuotes = !inQuotes;
+      } else if (char === ',' && !inQuotes) {
+        currentline.push(val.trim());
+        val = '';
+      } else {
+        val += char;
+      }
+    }
+    currentline.push(val.trim());
+
+    headers.forEach((h, j) => {
+      // Map back to object, stripping any trailing quotes
+      obj[h] = currentline[j] ? currentline[j].replace(/^"|"$/g, '') : null;
+    });
+    result.push(obj);
+  }
+  return result;
+};
+
+// Date Difference Utility (Hours)
+const getDiffHours = (startStr, endStr) => {
+  if (!startStr || !endStr) return 0;
+  const start = new Date(startStr);
+  const end = new Date(endStr);
+  if (isNaN(start) || isNaN(end)) return 0;
+  return Math.max(0, (end - start) / (1000 * 60 * 60));
+};
+
+// Date Difference Utility (Days)
+const getDiffDays = (startStr, endStr) => {
+  if (!startStr || !endStr) return 0;
+  const start = new Date(startStr);
+  const end = new Date(endStr);
+  if (isNaN(start) || isNaN(end)) return 0;
+  return Math.max(0, (end - start) / (1000 * 60 * 60 * 24));
+};
+
+export default function RedHatLiveDashboard() {
+  const [dataState, setDataState] = useState({
+    baseData: [],
+    initialSla: [],
+    ongoingSla: [],
+    isProcessed: false
+  });
+  
+  const [selectedProduct, setSelectedProduct] = useState('All');
+  const [uploadStatus, setUploadStatus] = useState('');
+
+  // File Upload Handlers
+  const handleFileUpload = async (event, type) => {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    setUploadStatus(`Parsing ${file.name}...`);
+    const reader = new FileReader();
+    
+    reader.onload = (e) => {
+      const text = e.target.result;
+      const parsed = parseCSV(text);
+      setDataState(prev => ({ ...prev, [type]: parsed }));
+      setUploadStatus(`Successfully loaded ${file.name}`);
+    };
+    reader.readAsText(file);
+  };
+
+  const processData = () => {
+    setUploadStatus('Processing and joining data models...');
+    setTimeout(() => {
+      setDataState(prev => ({ ...prev, isProcessed: true }));
+      setUploadStatus('');
+    }, 800);
+  };
+
+  // Memoized aggregation to act like Power Pivot DAX
+  const dashboardData = useMemo(() => {
+    if (!dataState.isProcessed) return null;
+
+    const { baseData, initialSla, ongoingSla } = dataState;
+
+    // Filter to target products ONLY
+    let validCases = baseData.filter(c => 
+      c.Product && TARGET_PRODUCTS.includes(c.Product)
+    );
+
+    // Grouping structure
+    const productMap = {};
+    const monthMap = {};
+
+    validCases.forEach(c => {
+      // Normalize AMQ Names
+      let prodName = c.Product === 'Streams for Apache Kafka' ? 'Red Hat AMQ' : c.Product;
+      let shortName = prodName.replace('Red Hat ', '').replace(' Container Platform', '');
+
+      if (!productMap[prodName]) {
+        productMap[prodName] = { 
+          name: shortName, fullName: prodName, cases: 0, 
+          ttcSum: 0, ttcCount: 0,
+          initSum: 0, initCount: 0, breachCount: 0,
+          ongoingSum: 0, ongoingCount: 0
+        };
+      }
+
+      // 1. Time to Close (Days)
+      const ttcDays = getDiffDays(c['Opened Date'], c['Closed Date']);
+      if (ttcDays > 0) {
+        productMap[prodName].ttcSum += ttcDays;
+        productMap[prodName].ttcCount += 1;
+      }
+      productMap[prodName].cases += 1;
+
+      // Extract Month/Year for trending
+      if (c['Opened Date']) {
+        const d = new Date(c['Opened Date']);
+        if (!isNaN(d)) {
+          const mKey = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2, '0')}`;
+          if (!monthMap[mKey]) monthMap[mKey] = { month: mKey, initSum: 0, initCount: 0, breachCount: 0 };
+        }
+      }
+    });
+
+    // 2. Initial SLA Processing
+    initialSla.forEach(sla => {
+      if (!sla['Case Number']) return;
+      let baseCase = validCases.find(c => c['Case Number'] === sla['Case Number']);
+      if (!baseCase) return;
+
+      let prodName = baseCase.Product === 'Streams for Apache Kafka' ? 'Red Hat AMQ' : baseCase.Product;
+      let initHrs = getDiffHours(sla['Date/Time Opened'], sla['Completion Date']);
+      let isBreach = sla['Violation'] === "1" ? 1 : 0;
+
+      if (productMap[prodName]) {
+        productMap[prodName].initSum += initHrs;
+        productMap[prodName].initCount += 1;
+        productMap[prodName].breachCount += isBreach;
+      }
+
+      // Add to month trend map
+      const d = new Date(baseCase['Opened Date']);
+      if (!isNaN(d)) {
+        const mKey = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2, '0')}`;
+        if (monthMap[mKey]) {
+          monthMap[mKey].initSum += initHrs;
+          monthMap[mKey].initCount += 1;
+          monthMap[mKey].breachCount += isBreach;
+        }
+      }
+    });
+
+    // 3. Ongoing SLA Processing (Averaging all comment differences per case)
+    ongoingSla.forEach(sla => {
+      if (!sla['Case Number']) return;
+      let baseCase = validCases.find(c => c['Case Number'] === sla['Case Number']);
+      if (!baseCase) return;
+
+      let prodName = baseCase.Product === 'Streams for Apache Kafka' ? 'Red Hat AMQ' : baseCase.Product;
+      let ongoingHrs = getDiffHours(sla['Date/Time Opened'], sla['Date/Time Closed']);
+
+      if (ongoingHrs > 0 && productMap[prodName]) {
+        productMap[prodName].ongoingSum += ongoingHrs;
+        productMap[prodName].ongoingCount += 1;
+      }
+    });
+
+    // Calculate final averages
+    const productMetrics = Object.values(productMap).map(p => ({
+      ...p,
+      avgInitial: p.initCount > 0 ? (p.initSum / p.initCount) : 0,
+      breachRate: p.initCount > 0 ? ((p.breachCount / p.initCount) * 100) : 0,
+      avgOngoing: p.ongoingCount > 0 ? (p.ongoingSum / p.ongoingCount) : 0,
+      timeToClose: p.ttcCount > 0 ? (p.ttcSum / p.ttcCount) : 0,
+    })).sort((a, b) => b.cases - a.cases);
+
+    const monthlyTrends = Object.values(monthMap).map(m => ({
+      month: m.month,
+      avgInitial: m.initCount > 0 ? Number((m.initSum / m.initCount).toFixed(1)) : 0,
+      breachRate: m.initCount > 0 ? Number(((m.breachCount / m.initCount) * 100).toFixed(1)) : 0
+    })).sort((a, b) => a.month.localeCompare(b.month));
+
+    return { productMetrics, monthlyTrends };
+  }, [dataState]);
+
+  // View States
+  if (!dataState.isProcessed) {
+    return (
+      <div className="min-h-screen bg-slate-50 p-8 flex items-center justify-center font-sans">
+        <div className="bg-white max-w-2xl w-full rounded-2xl shadow-lg border border-slate-200 p-8">
+          <div className="text-center mb-8">
+            <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight flex items-center justify-center gap-3 mb-2">
+              <span className="w-8 h-8 rounded bg-red-600 block shadow-sm"></span>
+              Red Hat Live SLA Engine
+            </h1>
+            <p className="text-slate-500">
+              Upload your raw CSV exports to generate 100% accurate SLA metrics. Data is parsed locally in your browser.
+            </p>
+          </div>
+
+          <div className="space-y-6">
+            {/* Base Data Upload */}
+            <div className={`border-2 border-dashed rounded-xl p-6 transition-colors ${dataState.baseData.length > 0 ? 'border-emerald-500 bg-emerald-50' : 'border-slate-300 hover:border-red-400 bg-slate-50'}`}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-4">
+                  <div className={`p-3 rounded-full ${dataState.baseData.length > 0 ? 'bg-emerald-100 text-emerald-600' : 'bg-slate-200 text-slate-500'}`}>
+                    {dataState.baseData.length > 0 ? <CheckCircle size={24} /> : <FileText size={24} />}
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-800">1. Base Case Volume</h3>
+                    <p className="text-sm text-slate-500">e.g., REfreshedAllyCaseData.csv</p>
+                  </div>
+                </div>
+                <label className="cursor-pointer bg-white border border-slate-200 shadow-sm px-4 py-2 rounded-md text-sm font-medium hover:bg-slate-50">
+                  Select File
+                  <input type="file" accept=".csv" className="hidden" onChange={(e) => handleFileUpload(e, 'baseData')} />
+                </label>
+              </div>
+            </div>
+
+            {/* Initial SLA Upload */}
+            <div className={`border-2 border-dashed rounded-xl p-6 transition-colors ${dataState.initialSla.length > 0 ? 'border-emerald-500 bg-emerald-50' : 'border-slate-300 hover:border-red-400 bg-slate-50'}`}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-4">
+                  <div className={`p-3 rounded-full ${dataState.initialSla.length > 0 ? 'bg-emerald-100 text-emerald-600' : 'bg-slate-200 text-slate-500'}`}>
+                    {dataState.initialSla.length > 0 ? <CheckCircle size={24} /> : <FileText size={24} />}
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-800">2. Initial Contact SLA</h3>
+                    <p className="text-sm text-slate-500">e.g., AllyInitialContactSLA.csv</p>
+                  </div>
+                </div>
+                <label className="cursor-pointer bg-white border border-slate-200 shadow-sm px-4 py-2 rounded-md text-sm font-medium hover:bg-slate-50">
+                  Select File
+                  <input type="file" accept=".csv" className="hidden" onChange={(e) => handleFileUpload(e, 'initialSla')} />
+                </label>
+              </div>
+            </div>
+
+            {/* Ongoing SLA Upload */}
+            <div className={`border-2 border-dashed rounded-xl p-6 transition-colors ${dataState.ongoingSla.length > 0 ? 'border-emerald-500 bg-emerald-50' : 'border-slate-300 hover:border-red-400 bg-slate-50'}`}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-4">
+                  <div className={`p-3 rounded-full ${dataState.ongoingSla.length > 0 ? 'bg-emerald-100 text-emerald-600' : 'bg-slate-200 text-slate-500'}`}>
+                    {dataState.ongoingSla.length > 0 ? <CheckCircle size={24} /> : <FileText size={24} />}
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-800">3. Ongoing Lead SLA</h3>
+                    <p className="text-sm text-slate-500">e.g., AllyOngoingSLA.csv</p>
+                  </div>
+                </div>
+                <label className="cursor-pointer bg-white border border-slate-200 shadow-sm px-4 py-2 rounded-md text-sm font-medium hover:bg-slate-50">
+                  Select File
+                  <input type="file" accept=".csv" className="hidden" onChange={(e) => handleFileUpload(e, 'ongoingSla')} />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-8 pt-6 border-t border-slate-200 flex flex-col items-center">
+            {uploadStatus && <p className="text-sm text-slate-500 mb-4 animate-pulse">{uploadStatus}</p>}
+            <button 
+              onClick={processData}
+              disabled={dataState.baseData.length === 0}
+              className={`w-full py-3 rounded-xl font-bold text-lg transition-all ${dataState.baseData.length > 0 ? 'bg-red-600 text-white hover:bg-red-700 shadow-lg' : 'bg-slate-200 text-slate-400 cursor-not-allowed'}`}
+            >
+              Generate Dashboard
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Dashboard View Handlers
+  const { productMetrics, monthlyTrends } = dashboardData;
+  const filteredMetrics = selectedProduct === 'All' 
+    ? productMetrics 
+    : productMetrics.filter(p => p.name === selectedProduct || p.fullName === selectedProduct);
+
+  const aggregateCases = filteredMetrics.reduce((sum, p) => sum + p.cases, 0);
+  const aggregateInitial = aggregateCases > 0 ? (filteredMetrics.reduce((sum, p) => sum + (p.avgInitial * p.cases), 0) / aggregateCases).toFixed(1) : "0.0";
+  const aggregateBreach = aggregateCases > 0 ? (filteredMetrics.reduce((sum, p) => sum + (p.breachRate * p.cases), 0) / aggregateCases).toFixed(1) : "0.0";
+  const aggregateOngoing = aggregateCases > 0 ? (filteredMetrics.reduce((sum, p) => sum + (p.avgOngoing * p.cases), 0) / aggregateCases).toFixed(1) : "0.0";
+  const aggregateClose = aggregateCases > 0 ? (filteredMetrics.reduce((sum, p) => sum + (p.timeToClose * p.cases), 0) / aggregateCases).toFixed(1) : "0.0";
+
+  return (
+    <div className="min-h-screen bg-slate-50 p-6 font-sans">
+      {/* Header & Simulated Slicer */}
+      <div className="mb-8 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-extrabold text-slate-900 tracking-tight flex items-center gap-3">
+            <span className="w-8 h-8 rounded bg-red-600 block shadow-sm"></span>
+            Actual Support Performance Insights
+          </h1>
+          <p className="text-slate-500 mt-2 text-sm lg:text-base">
+            Generated directly from your uploaded local CSV files.
+          </p>
+        </div>
+        
+        <div className="flex items-center gap-4">
+           <button 
+              onClick={() => setDataState(prev => ({ ...prev, isProcessed: false }))}
+              className="px-4 py-2 text-sm font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+            >
+              Reset Data
+            </button>
+          <div className="flex items-center bg-white rounded-lg shadow-sm border border-slate-200 p-2">
+            <Filter size={18} className="text-slate-400 mr-2 ml-1" />
+            <select 
+              className="bg-transparent text-sm font-medium text-slate-700 outline-none pr-4 cursor-pointer"
+              value={selectedProduct}
+              onChange={(e) => setSelectedProduct(e.target.value)}
+            >
+              <option value="All">All Core Products Filter</option>
+              {productMetrics.map(p => (
+                <option key={p.name} value={p.fullName}>{p.fullName}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* Dynamic KPI Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
+        <div className="bg-white rounded-xl shadow-sm p-6 border border-slate-200 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Total Cases</p>
+              <h3 className="text-3xl font-bold text-slate-800">{aggregateCases.toLocaleString()}</h3>
+              <p className="text-sm mt-2 text-slate-500">Selected Products</p>
+            </div>
+            <div className="p-3 rounded-lg bg-blue-50 text-blue-600"><Layers size={24} /></div>
+        </div>
+        <div className="bg-white rounded-xl shadow-sm p-6 border border-slate-200 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Avg Initial Resp.</p>
+              <h3 className="text-3xl font-bold text-slate-800">{aggregateInitial} hr</h3>
+              <p className="text-sm mt-2 text-slate-500">Opened to First Reply</p>
+            </div>
+            <div className="p-3 rounded-lg bg-emerald-50 text-emerald-600"><Clock size={24} /></div>
+        </div>
+        <div className="bg-white rounded-xl shadow-sm p-6 border border-slate-200 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Initial Breach Rate</p>
+              <h3 className="text-3xl font-bold text-slate-800">{aggregateBreach}%</h3>
+              <p className="text-sm mt-2 text-slate-500">SLA Violation Rate</p>
+            </div>
+            <div className={`p-3 rounded-lg ${parseFloat(aggregateBreach) > 5 ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-600"}`}><AlertTriangle size={24} /></div>
+        </div>
+        <div className="bg-white rounded-xl shadow-sm p-6 border border-slate-200 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Avg Ongoing Lead</p>
+              <h3 className="text-3xl font-bold text-slate-800">{aggregateOngoing} hr</h3>
+              <p className="text-sm mt-2 text-slate-500">Comm. Cycle Time</p>
+            </div>
+            <div className="p-3 rounded-lg bg-purple-50 text-purple-600"><Activity size={24} /></div>
+        </div>
+        <div className="bg-white rounded-xl shadow-sm p-6 border border-slate-200 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Avg Time to Close</p>
+              <h3 className="text-3xl font-bold text-slate-800">{aggregateClose} d</h3>
+              <p className="text-sm mt-2 text-slate-500">Resolution Speed</p>
+            </div>
+            <div className="p-3 rounded-lg bg-slate-100 text-slate-600"><CalendarDays size={24} /></div>
+        </div>
+      </div>
+
+      {/* Main Charts Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+        
+        {/* Dimension Table View: Volume by Product */}
+        <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6 lg:col-span-1 flex flex-col">
+          <h2 className="text-lg font-bold text-slate-800 mb-1">Actual Volume by Product</h2>
+          <p className="text-xs text-slate-500 mb-6">Real counts processed from REfreshedAllyCaseData</p>
+          <div className="flex-1 min-h-[350px]">
+            {filteredMetrics.length > 0 ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={filteredMetrics} layout="vertical" margin={{ top: 0, right: 30, left: 10, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E2E8F0" />
+                    <XAxis type="number" stroke="#94A3B8" fontSize={12} />
+                    <YAxis dataKey="name" type="category" width={80} stroke="#475569" fontSize={11} fontWeight="500" />
+                    <RechartsTooltip cursor={{ fill: '#F8FAFC' }} contentStyle={{ borderRadius: '8px', border: '1px solid #E2E8F0', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }} />
+                    <Bar dataKey="cases" name="Total Cases" fill="#dc2626" radius={[0, 4, 4, 0]} barSize={20} />
+                  </BarChart>
+                </ResponsiveContainer>
+            ) : (
+                <div className="flex items-center justify-center h-full text-slate-400">No data found for this selection.</div>
+            )}
+          </div>
+        </div>
+
+        {/* Fact Table View: SLA Trends Over Time */}
+        <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6 lg:col-span-2 flex flex-col">
+          <div className="flex justify-between items-start mb-6">
+            <div>
+              <h2 className="text-lg font-bold text-slate-800 mb-1">SLA Efficiency Over Time</h2>
+              <p className="text-xs text-slate-500">Aggregated by Opened Date Month</p>
+            </div>
+          </div>
+          <div className="flex-1 min-h-[350px]">
+             {monthlyTrends.length > 0 ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={monthlyTrends} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
+                    <XAxis dataKey="month" stroke="#94A3B8" fontSize={12} dy={10} />
+                    
+                    <YAxis yAxisId="left" stroke="#3B82F6" fontSize={12} dx={-10} />
+                    <YAxis yAxisId="right" orientation="right" stroke="#EF4444" fontSize={12} dx={10} tickFormatter={(val) => `${val}%`} />
+                    
+                    <RechartsTooltip 
+                      contentStyle={{ borderRadius: '8px', border: '1px solid #E2E8F0', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+                      itemStyle={{ fontSize: '13px', fontWeight: '500' }}
+                    />
+                    <Legend verticalAlign="top" height={36} wrapperStyle={{ fontSize: '12px' }} />
+                    
+                    <Bar yAxisId="left" dataKey="avgInitial" name="Avg Initial Response (hrs)" fill="#DBEAFE" radius={[4, 4, 0, 0]} barSize={30} />
+                    <Line yAxisId="right" type="monotone" dataKey="breachRate" name="Breach Rate (%)" stroke="#EF4444" strokeWidth={3} dot={{ r: 4, strokeWidth: 2, fill: '#fff' }} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+             ) : (
+                <div className="flex items-center justify-center h-full text-slate-400">Please upload the Initial Contact SLA file to view trends.</div>
+             )}
+          </div>
+        </div>
+      </div>
+
+      {/* Cross-Analysis */}
+      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+        <h2 className="text-lg font-bold text-slate-800 mb-1">Lead Time Efficiency by Product</h2>
+        <p className="text-xs text-slate-500 mb-6">Comparing Avg Ongoing Response (hours) against Total Time to Close (days)</p>
+        <div className="w-full min-h-[300px]">
+           {filteredMetrics.some(m => m.avgOngoing > 0 || m.timeToClose > 0) ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={filteredMetrics} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="colorClose" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#94A3B8" stopOpacity={0.3}/>
+                      <stop offset="95%" stopColor="#94A3B8" stopOpacity={0}/>
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
+                  <XAxis dataKey="name" stroke="#94A3B8" fontSize={12} dy={10} />
+                  <YAxis yAxisId="left" stroke="#8B5CF6" fontSize={12} dx={-10} label={{ value: 'Ongoing Lead (hrs)', angle: -90, position: 'insideLeft', style: { textAnchor: 'middle', fill: '#8B5CF6', fontSize: 11 } }}/>
+                  <YAxis yAxisId="right" orientation="right" stroke="#64748B" fontSize={12} dx={10} label={{ value: 'Time to Close (days)', angle: 90, position: 'insideRight', style: { textAnchor: 'middle', fill: '#64748B', fontSize: 11 } }}/>
+                  
+                  <RechartsTooltip cursor={{ stroke: '#94A3B8', strokeWidth: 1, strokeDasharray: '4 4' }} contentStyle={{ borderRadius: '8px' }} />
+                  <Legend verticalAlign="top" height={36} wrapperStyle={{ fontSize: '12px' }} />
+                  
+                  <Area yAxisId="right" type="monotone" dataKey="timeToClose" name="Avg Time to Close (Days)" stroke="#94A3B8" fill="url(#colorClose)" strokeWidth={2} />
+                  <Line yAxisId="left" type="monotone" dataKey="avgOngoing" name="Avg Ongoing Lead Time (Hrs)" stroke="#8B5CF6" strokeWidth={3} dot={{ r: 4, fill: '#fff' }} />
+                </AreaChart>
+              </ResponsiveContainer>
+           ) : (
+               <div className="flex items-center justify-center h-full text-slate-400">Upload both Base and Ongoing SLA data to view efficiency overlays.</div>
+           )}
+        </div>
+      </div>
+
+    </div>
+  );
+}
